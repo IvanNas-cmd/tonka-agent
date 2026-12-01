@@ -1,8 +1,8 @@
 # tonka_agent v4.0
 
-Автономный персональный AI-агент в Telegram с ReAct-циклом, фоновым планировщиком в SQLite, интеграцией Google Workspace (Drive, Docs, Sheets, Forms, Calendar), Telethon MTProto, разбором медиа и удалённым SSH-мостом к macOS.
+24/7 autonomous Telegram AI assistant powered by a 30-tool ReAct loop, SQLite background scheduler, Google Workspace integrations, Telethon MTProto, media transcription, and an optional Tailscale SSH bridge to macOS.
 
-## Архитектура
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -16,29 +16,29 @@ flowchart LR
     TOOLS --> MAC["SSH over Tailscale -> macOS (Apple Music, Notes, screen)"]
 ```
 
-## Ключевые возможности
+## Features
 
-- **ReAct-агент и каскад моделей (`bot.py`)**:
-  - Поддержка Telegram Forum Topics (отдельная история диалога на каждую ветку/задачу) и live-обновление шагов выполнения.
-  - Каскадное переключение моделей Gemini с маршрутизацией через `GEMINI_PROXY` (HTTP / SOCKS5) и автоматическим фолбэком на OpenRouter / Pollinations.
-  - Кнопки подтверждения (`InlineKeyboard`) перед отправкой сообщений от имени пользователя.
+- **ReAct Loop & Model Cascade (`bot.py`)**:
+  - Telegram Forum Topics support with isolated per-thread conversation history and live step status updates.
+  - Multi-model Gemini cascade routed via optional `GEMINI_PROXY` (`HTTP` / `SOCKS5`) with OpenRouter / Pollinations fallback.
+  - Inline confirmation buttons before sending outbound Telegram messages on the user's behalf.
 - **Google Workspace (`gsuite.py`, `auth_google.py`)**:
-  - `gdrive`: поиск/список, папки, перенос, копирование, шаринг (`email` или доступ по ссылке), загрузка/скачивание и экспорт.
-  - `gdocs`: создание, чтение (включая таблицы), дописывание, поиск и замена, перезапись.
-  - `gsheets`: создание, инспекция вкладок, чтение, запись и добавление строк.
-  - `gforms`: создание форм с разными типами вопросов, просмотр структуры и ответов.
-  - `gcalendar`: просмотр событий, список календарей, создание, перенос и удаление встреч.
-- **Проактивный планировщик и учёт (`storage.py`)**:
-  - Напоминания (`+20m`, `08:30`, `daily 08:15`, `weekdays 08:15`, `every 30m`) с безопасным управлением соединениями SQLite.
-  - Фоновые трекеры изменений URL, Telegram-чатов и shell-команд.
-  - Личная база заметок, идей и трат (`ledger_add` / `ledger_query`).
-- **Мультимедиа, поиск и удалённый мост (`tools.py`)**:
-  - Расшифровка голосовых сообщений, кружочков, изображений, `.pdf` и `.docx`.
-  - Конспектирование видео по ссылкам через `yt-dlp` (субтитры / аудио).
-  - Веб-поиск (Bing RSS + DuckDuckGo fallback), чтение публичных Google Docs/Sheets.
-  - Опциональный SSH-мост к macOS по Tailscale (`run_mac`, Apple Music, Apple Notes, буфер обмена).
+  - `gdrive`: list, search, metadata, folders, move, copy, share (`email` or public link), upload/download and export.
+  - `gdocs`: create, read (including tables), append, find-and-replace, overwrite.
+  - `gsheets`: create, inspect tabs, read ranges, write/append rows, clear.
+  - `gforms`: create forms with typed questions, inspect structure, fetch responses.
+  - `gcalendar`: list calendars and upcoming events, create, update, and delete events (`Europe/Minsk` by default).
+- **Proactive Scheduler & Personal DB (`storage.py`)**:
+  - One-shot and recurring reminders (`+20m`, `08:30`, `daily 08:15`, `weekdays 08:15`, `every 30m`) with leak-free SQLite connection context management.
+  - Background watchers for web URLs, Telegram chats, and shell command outputs.
+  - Personal SQLite ledger (`ledger_add` / `ledger_query`) for notes, ideas, and expenses.
+- **Media, Search & macOS Bridge (`tools.py`)**:
+  - Transcription and analysis for voice notes, video notes, images, `.pdf`, and `.docx` files.
+  - Video summarization via `yt-dlp` (captions or audio fallback).
+  - Web search (Bing RSS with DuckDuckGo fallback) and public Google Docs/Sheets text fetching.
+  - Optional Tailscale SSH bridge to macOS (`run_mac`, Apple Music playback, Apple Notes, clipboard/screen peek).
 
-## Быстрый старт
+## Quick Start
 
 ```bash
 python3 -m venv venv
@@ -47,13 +47,13 @@ pip install -r requirements.txt
 
 cp .env.example .env
 cp memory.example.md memory.md
-# Заполнить TELEGRAM_BOT_TOKEN, GEMINI_API_KEY и ALLOWED_USER_ID в .env
+# Set TELEGRAM_BOT_TOKEN, GEMINI_API_KEY, and ALLOWED_USER_ID in .env
 
 python3 bot.py
 ```
 
-Для подключения Google Workspace:
-1. Включите Drive, Docs, Sheets, Forms и Calendar API в Google Cloud Console и скачайте OAuth Desktop JSON как `google_credentials.json`.
-2. Выполните одноразовую авторизацию: `python3 auth_google.py --port 8765`.
+To enable Google Workspace tools:
+1. Enable Drive, Docs, Sheets, Forms, and Calendar APIs in Google Cloud Console and save the OAuth Desktop client JSON as `google_credentials.json`.
+2. Run one-time authorization: `python3 auth_google.py --port 8765`.
 
-Для развёртывания 24/7 на Ubuntu через `systemd` используйте `deploy/install_ubuntu.sh`.
+For 24/7 Ubuntu server deployment with `systemd`, see `deploy/install_ubuntu.sh`.
