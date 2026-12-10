@@ -1,0 +1,58 @@
+services:
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.proxy
+    container_name: tonka-station-proxy
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      MODEL_API_ALLOWLIST: "${MODEL_API_ALLOWLIST:-generativelanguage.googleapis.com:443}"
+      UPSTREAM_PROXY: "${GEMINI_PROXY:-}"
+      UPSTREAM_STATION_HOST: "station"
+      UPSTREAM_STATION_PORT: "8787"
+    ports:
+      - "127.0.0.1:8787:8787"
+    networks:
+      - station-internal
+      - station-egress
+    restart: unless-stopped
+
+  station:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tonka-ai-station
+    depends_on:
+      - egress-proxy
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ../notes:/data/notes:ro
+    environment:
+      NOTES_DIR: "/data/notes"
+      AGENTS_PATH: "/app/AGENTS.md"
+      HTTP_PROXY: "http://egress-proxy:3128"
+      HTTPS_PROXY: "http://egress-proxy:3128"
+      NO_PROXY: "localhost,127.0.0.1,egress-proxy,station"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      STATION_MODEL: "${STATION_MODEL:-gemini-3.5-flash}"
+      STATION_EMBED_MODEL: "${STATION_EMBED_MODEL:-gemini-embedding-001}"
+      STATION_AUTH_TOKEN: "${STATION_AUTH_TOKEN:-}"
+    networks:
+      - station-internal
+    restart: unless-stopped
+
+networks:
+  station-internal:
+    internal: true
+  station-egress:
+    driver: bridge

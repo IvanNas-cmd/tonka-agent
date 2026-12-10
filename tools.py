@@ -24,8 +24,17 @@ import gsuite
 import storage
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATION_DIR = os.path.join(BASE_DIR, "station")
+if STATION_DIR not in sys.path:
+    sys.path.insert(0, STATION_DIR)
+import guard as station_guard
+import approval as station_approval
+
 MEMORY_FILE = os.path.join(BASE_DIR, "memory.md")
 PENDING_FILE = os.path.join(BASE_DIR, "pending_sends.json")
+APPROVAL_STORE = station_approval.ApprovalStore(os.path.join(BASE_DIR, "pending_actions.json"))
+STATION_URL = os.environ.get("STATION_URL", "http://127.0.0.1:8787").rstrip("/")
+STATION_AUTH_TOKEN = os.environ.get("STATION_AUTH_TOKEN", "").strip()
 WATCHER_STATE = os.environ.get("WATCHER_STATE", os.path.join(BASE_DIR, "watcher_state.json"))
 WATCHER_SCRIPT = os.environ.get("WATCHER_SCRIPT", os.path.join(BASE_DIR, "watcher.py"))
 WATCHER_LOCK = "/tmp/intern_watcher.lock"
@@ -63,6 +72,9 @@ def _truncate(text: str, limit: int = 4500) -> str:
 
 def run_bash(command: str) -> str:
     """Execute a shell command on the current host and return stdout/stderr."""
+    dec = station_guard.check_command(command)
+    if not dec.allowed:
+        return f"BLOCKED [{dec.rule}]: {dec.reason}"
     try:
         res = subprocess.run(
             command,
@@ -72,8 +84,8 @@ def run_bash(command: str) -> str:
             timeout=35,
             executable=SHELL_BIN,
         )
-        out = res.stdout.strip()
-        err = res.stderr.strip()
+        out = station_guard.redact_secrets(res.stdout.strip())
+        err = station_guard.redact_secrets(res.stderr.strip())
         if err and not out:
             return _truncate(f"Error (exit {res.returncode}):\n{err}")
         if err and out:
@@ -86,7 +98,10 @@ def run_bash(command: str) -> str:
 
 
 def run_mac(command: str) -> str:
-    """Run a command on Vanya's MacBook (locally on macOS or via Tailscale SSH from Linux)."""
+    """Run a command on macOS (locally on macOS or via Tailscale SSH from Linux)."""
+    dec = station_guard.check_command(command)
+    if not dec.allowed:
+        return f"BLOCKED [{dec.rule}]: {dec.reason}"
     if sys.platform == "darwin" and not MAC_SSH_HOST:
         return run_bash(command)
     if not MAC_SSH_HOST:
@@ -100,7 +115,7 @@ def run_mac(command: str) -> str:
         )
         if res.returncode == 255:
             return "MacBook сейчас спит или не в сети (Tailscale/SSH недоступен)."
-        out = res.stdout.strip() or res.stderr.strip()
+        out = station_guard.redact_secrets(res.stdout.strip() or res.stderr.strip())
         return _truncate(out) if out else "(выполнено на MacBook)"
     except subprocess.TimeoutExpired:
         return "MacBook не ответил по SSH (таймаут)."
@@ -135,6 +150,9 @@ def _extract_doc_file(expanded: str) -> str:
 
 def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
     """Read lines from a local text file, directory, .pdf, or .docx."""
+    dec = station_guard.check_path(path)
+    if not dec.allowed:
+        return f"BLOCKED [{dec.rule}]: {dec.reason}"
     expanded = os.path.expanduser(path)
     if not os.path.exists(expanded):
         return f"Файл не найден: {expanded}"
@@ -149,13 +167,23 @@ def read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         s = max(0, int(start_line) - 1)
         e = min(len(lines), int(end_line))
         numbered = [f"{idx+1}: {line}" for idx, line in enumerate(lines[s:e], start=s)]
-        return _truncate(f"Файл {expanded} (строки {s+1}-{e} из {len(lines)}):\n" + "".join(numbered))
+        return _truncate(
+            station_guard.redact_secrets(
+                f"Файл {expanded} (строки {s+1}-{e} из {len(lines)}):\n" + "".join(numbered)
+            )
+        )
     except Exception as e:
         return f"Ошибка чтения: {e}"
 
 
 def write_file(path: str, content: str, append: bool = False) -> str:
     """Write or append text to a local file."""
+    dec = station_guard.check_path(path)
+    if not dec.allowed:
+        return f"BLOCKED [{dec.rule}]: {dec.reason}"
+    sec = station_guard.check_secret_text(content)
+    if not sec.allowed:
+        return f"BLOCKED [{sec.rule}]: {sec.reason}"
     expanded = os.path.expanduser(path)
     try:
         os.makedirs(os.path.dirname(os.path.abspath(expanded)), exist_ok=True)
@@ -1690,11 +1718,147 @@ TOOL_DECLARATIONS = [
             "required": ["fact"],
         },
     },
+    {
+        "name": "notes_station",
+        "description": (
+            "Изолированная персональная ИИ-станция в read-only Docker поверх ./notes: "
+            "гибридный RAG-поиск (BM25 + векторы) и строгий ответ только по заметкам со сносками [n] и ссылкой на файл."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "'ask' (ответ со сносками [n]), 'search' (гибридный поиск фрагментов) или 'read' (чтение файла из ./notes)",
+                },
+                "query": {
+                    "type": "STRING",
+                    "description": "Вопрос (для ask) или поисковый запрос (для search)",
+                },
+                "path": {
+                    "type": "STRING",
+                    "description": "Относительный путь к заметке внутри ./notes (для action='read', например 'welcome.md')",
+                },
+                "top_k": {
+                    "type": "INTEGER",
+                    "description": "Количество фрагментов (по умолчанию 5)",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 
-async def execute_tool(name: str, args: dict, context: dict | None = None) -> str:
-    """Dispatch a Gemini functionCall to the matching Python tool."""
+async def notes_station(action: str = "ask", query: str = "", path: str = "", top_k: int = 5) -> str:
+    """Query the isolated read-only Docker AI Station over loopback (127.0.0.1:8787)."""
+    act = (action or "ask").strip().lower()
+    headers = {"Content-Type": "application/json"}
+    if STATION_AUTH_TOKEN:
+        headers["Authorization"] = f"Bearer {STATION_AUTH_TOKEN}"
+
+    if act == "ask":
+        endpoint = "/ask"
+        payload = {"question": query, "top_k": int(top_k or 5)}
+    elif act == "search":
+        endpoint = "/search"
+        payload = {"query": query, "top_k": int(top_k or 5)}
+    elif act == "read":
+        endpoint = "/read"
+        payload = {"path": path, "start_line": 1, "end_line": 200}
+    else:
+        return f"Неизвестное действие notes_station: '{act}'. Используй 'ask', 'search' или 'read'."
+
+    try:
+        async with httpx.AsyncClient(timeout=40.0) as client:
+            r = await client.post(f"{STATION_URL}{endpoint}", headers=headers, json=payload)
+        data = r.json()
+    except Exception as exc:
+        return (
+            f"ИИ-станция ({STATION_URL}) недоступна: {exc}. "
+            f"Запусти контейнер: cd {STATION_DIR} && docker compose --env-file ../.env up -d"
+        )
+
+    if not data.get("ok"):
+        return f"ИИ-станция: {data.get('error', 'неизвестная ошибка')}"
+
+    if act == "ask":
+        return str(data.get("answer", ""))
+    if act == "search":
+        results = data.get("results", [])
+        if not results:
+            return "В заметках (./notes) ничего не найдено."
+        lines = [f"Гибридный поиск ({data.get('vector_backend', 'hybrid')}):"]
+        for item in results:
+            lines.append(
+                f"{item['footnote']} {item['file']} ({item['lines']}) — {item['heading']} "
+                f"[RRF={item['rrf_score']}, BM25={item['bm25_rank']}, VEC={item['vec_rank']}]\n"
+                f"{item['snippet'][:240]}"
+            )
+        return "\n\n".join(lines)
+    return f"{data.get('file')} (L{data.get('start_line')}-L{data.get('end_line')}):\n{data.get('content', '')}"
+
+
+async def execute_pending_action(action_id: str, context: dict | None = None) -> str:
+    """Execute a previously user-approved outbound action exactly once."""
+    item, err = APPROVAL_STORE.pop_for_execution(action_id)
+    if not item:
+        return err
+    exec_ctx = dict(context or {})
+    if item.get("origin_chat_id") and not exec_ctx.get("chat_id"):
+        exec_ctx["chat_id"] = item["origin_chat_id"]
+    if item.get("origin_thread_id") and not exec_ctx.get("thread_id"):
+        exec_ctx["thread_id"] = item["origin_thread_id"]
+    return await execute_tool(item["tool"], item.get("args", {}), context=exec_ctx, bypass_approval=True)
+
+
+def cancel_pending_action(action_id: str) -> str:
+    """Cancel a pending outbound action when the user taps Reject."""
+    return APPROVAL_STORE.cancel(action_id)
+
+
+async def execute_tool(
+    name: str,
+    args: dict,
+    context: dict | None = None,
+    bypass_approval: bool = False,
+) -> str:
+    """Dispatch a Gemini functionCall with security guard hook and outbound approval gate."""
+    args = args or {}
+
+    dec = station_guard.check_tool_call(name, args)
+    if not dec.allowed:
+        return f"BLOCKED [{dec.rule}]: {dec.reason}"
+
+    if not bypass_approval:
+        requires_btn, summary = station_approval.needs_approval(name, args)
+        if requires_btn:
+            ctx = context or {}
+            bot_token = ctx.get("bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", "")
+            chat_id = ctx.get("chat_id")
+            thread_id = ctx.get("thread_id")
+            record = APPROVAL_STORE.create(name, args, summary, context=ctx)
+            if not bot_token or not chat_id:
+                return (
+                    f"Требуется подтверждение кнопкой в Telegram (id={record['id']}): {summary}. "
+                    f"Выполнение без кнопки заблокировано."
+                )
+            _, msg = await station_approval.send_approval_prompt(record, bot_token, chat_id, thread_id=thread_id)
+            return msg
+
+    result = await _execute_tool_inner(name, args, context=context)
+    return station_guard.redact_secrets(str(result))
+
+
+async def _execute_tool_inner(name: str, args: dict, context: dict | None = None) -> str:
+    """Internal tool dispatcher after guard and approval checks have passed."""
+    if name == "notes_station":
+        return await notes_station(
+            args.get("action", "ask"),
+            args.get("query", ""),
+            args.get("path", ""),
+            args.get("top_k", 5),
+        )
     if name == "run_bash":
         return await asyncio.to_thread(run_bash, args.get("command", ""))
     if name == "run_mac":

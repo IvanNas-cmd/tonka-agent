@@ -1,0 +1,15 @@
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN groupadd -g 10001 egress \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin egress
+
+WORKDIR /app
+COPY egress_proxy.py /app/egress_proxy.py
+RUN chown -R 10001:10001 /app
+
+USER 10001:10001
+EXPOSE 3128 8787
+CMD ["python3", "/app/egress_proxy.py"]

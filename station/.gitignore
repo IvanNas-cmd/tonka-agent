@@ -1,0 +1,9 @@
+# Never commit secrets or runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+__pycache__/
+*.pyc
+.pytest_cache/

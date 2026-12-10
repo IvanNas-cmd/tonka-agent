@@ -14,6 +14,7 @@ google_credentials.json
 google_token.json
 memory.md
 pending_sends.json
+pending_actions.json
 chat_history.json
 histories/
 logs/

@@ -39,6 +39,9 @@ from tools import (
     telegram_read,
     execute_pending_send,
     cancel_pending_send,
+    notes_station,
+    execute_pending_action,
+    cancel_pending_action,
 )
 
 LOG_DIR = os.environ.get(
@@ -105,6 +108,7 @@ def build_system_prompt(thread_id: int | None = None) -> str:
 - **Telegram и переговоры**: `telegram_chats`, `telegram_read`, `telegram_search_all` (глобальный поиск по ВСЕМ чатам и ЛС), `telegram_read_media` (расшифровка чужих ГС, кружочков, фото, PDF, DOCX из чатов), `telegram_send` (с кнопками ✅ Отправить / ❌ Отмена, отложкой по Минску и `send_as_voice=true`), `create_topic` (новая ветка-форма под таску).
 - **Голос и Видео**: `speak_voice` (озвучить ответ голосом пользователя), `analyze_video_url` (разбор YouTube/Reels/лекций через `yt-dlp` + субтитры/аудио).
 - **Google Workspace (Диск, Доки, Таблицы, Формы, Календарь)**: `gdrive` (поиск, папки, шаринг, перенос, загрузка/скачивание), `gdocs` (создание/чтение/правка/замена), `gsheets` (создание/чтение/запись/добавление строк), `gforms` (создание форм, вопросы, ответы), `gcalendar` (расписание, создание/перенос/удаление встреч в `Europe/Minsk`).
+- **Изолированная ИИ-станция по `./notes` (Docker read-only + гибридный RAG)**: `notes_station` (`ask` / `search` / `read`) — строгие ответы ТОЛЬКО по файлам из `./notes` со сносками `[n]` и ссылкой на файл (если данных нет — прямо так и говорит).
 - **MacBook, Заметки и Файлы**: `mac_peek` (`clipboard`, `screen` — скриншот и разбор экрана, `notes_list` / `notes_read` — Apple Notes), `read_file` (читает текст, `.pdf` и `.docx`), `write_file`, `send_file` (кидает готовый файл пользователя в чат), `run_bash`, `run_mac`.
 - **Стажерка / Публичные ссылки**: `interns_status` (счетчики слов и прямые ссылки на доки), `fetch_url` (читает открытые Google Docs/Sheets и сайты).
 - **Проактивность и Личная база**: `reminder_and_tracker` — напоминания (`+20m`, `08:30`, `daily 08:15`, `weekdays 08:15`, `every 30m`), фоновые трекеры изменений (`url`, `tg_chat`, `cmd`), учет трат/идей/заметок в SQLite (`ledger_add`, `ledger_query`).
@@ -552,6 +556,40 @@ async def handle_callback(client: httpx.AsyncClient, cb: dict):
                     "reply_markup": {"inline_keyboard": []},
                 },
             )
+    elif data_str.startswith("act_ok:"):
+        action_id = data_str.split(":", 1)[1]
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, "⏳ Выполняю подтверждённое действие...", parse_mode="")
+        res = await execute_pending_action(
+            action_id,
+            context={"bot_token": BOT_TOKEN, "chat_id": chat_id, "thread_id": thread_id},
+        )
+        if chat_id and msg_id:
+            await client.post(
+                f"{API_BASE}/editMessageText",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": f"✅ Выполнено:\n{str(res)[:3500]}",
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
+            hist = load_history(chat_id, thread_id)
+            hist.append({"role": "model", "parts": [{"text": f"[Подтверждено кнопкой]: {str(res)[:1000]}"}]})
+            save_history(chat_id, thread_id, hist)
+    elif data_str.startswith("act_no:"):
+        action_id = data_str.split(":", 1)[1]
+        res = cancel_pending_action(action_id)
+        if chat_id and msg_id:
+            await client.post(
+                f"{API_BASE}/editMessageText",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": msg_id,
+                    "text": f"❌ {res}",
+                    "reply_markup": {"inline_keyboard": []},
+                },
+            )
 
 
 async def handle_update(client: httpx.AsyncClient, update: dict):
@@ -592,6 +630,7 @@ async def handle_update(client: httpx.AsyncClient, update: dict):
             f"{forum_hint}\n\n"
             "Команды:\n"
             "• <code>/new название</code> — создать новую ветку-форму под таску\n"
+            "• <code>/notes вопрос</code> — запрос в изолированную Docker ИИ-станцию по ./notes со сносками [n]\n"
             "• <code>/model</code> — посмотреть/выбрать модель Gemini\n"
             "• <code>/plugins</code> — список всех подключенных плагинов\n"
             "• <code>/digest</code> — статус доков всех 6 команд стажеров\n"
@@ -641,8 +680,26 @@ async def handle_update(client: httpx.AsyncClient, update: dict):
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
+    if clean_cmd == "/notes" or clean_cmd.startswith("/notes "):
+        q = clean_cmd[6:].strip()
+        if not q:
+            await send_message(
+                client,
+                chat_id,
+                "Использование: <code>/notes твой вопрос</code> (поиск только по ./notes со сносками [n]).",
+                thread_id=thread_id,
+            )
+            return
+        res = await notes_station("ask", query=q)
+        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+        return
+
     if clean_cmd.startswith("/sh "):
-        res = await asyncio.to_thread(run_bash, clean_cmd[4:].strip())
+        res = await execute_tool(
+            "run_bash",
+            {"command": clean_cmd[4:].strip()},
+            context={"bot_token": BOT_TOKEN, "chat_id": chat_id, "thread_id": thread_id},
+        )
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
