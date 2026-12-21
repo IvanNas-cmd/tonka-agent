@@ -31,9 +31,12 @@ flowchart LR
   - **Telegram Entry & Outbound Approval Gate (`station/approval.py`)**: `/notes <question>` and `notes_station` tool for querying `./notes`; every outbound/mutating action (`telegram_send`, Google Workspace writes/shares, `write_file`, `run_bash`, `run_mac`) requires tapping inline `[✅ Подтвердить]` / `[❌ Отклонить]` buttons in Telegram (15-min TTL, single-use).
 
 - **ReAct Loop & Model Cascade (`bot.py`)**:
-  - Telegram Forum Topics support with isolated per-thread conversation history and live step status updates.
+  - Telegram Forum Topics support with isolated per-thread conversation history, concurrent update dispatch, and live step status updates.
+  - Native Telegram command menu (`setMyCommands`) plus inline buttons for `/menu`, `/model` switching, `/reminders` deletion, `/np` music controls, `/cal` ranges, and `Retry` on API errors.
   - Multi-model Gemini cascade routed via optional `GEMINI_PROXY` (`HTTP` / `SOCKS5`) with OpenRouter / Pollinations fallback.
-  - Inline confirmation buttons before sending outbound Telegram messages on the user's behalf.
+  - Rotating log files (`RotatingFileHandler`) with `httpx`/`httpcore` silenced so bot tokens and API keys are never written to logs.
+  - Remote Google OAuth re-authorization straight from Telegram (`/gauth`).
+  - Inline confirmation buttons before sending outbound Telegram messages or running mutating/host actions.
 - **Google Workspace (`gsuite.py`, `auth_google.py`)**:
   - `gdrive`: list, search, metadata, folders, move, copy, share (`email` or public link), upload/download and export.
   - `gdocs`: create, read (including tables), append, find-and-replace, overwrite.

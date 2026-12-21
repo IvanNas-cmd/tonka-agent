@@ -13,12 +13,15 @@ Features:
 import os
 import re
 import sys
+import time
+import uuid
 import html
 import json
 import base64
 import hashlib
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
 import httpx
 from datetime import datetime
 from dotenv import load_dotenv
@@ -27,6 +30,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 import storage
+import gsuite
 from tools import (
     TOOL_DECLARATIONS,
     MEMORY_FILE,
@@ -56,11 +60,40 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler(os.path.join(LOG_DIR, "tonka_agent.log")),
+        RotatingFileHandler(
+            os.path.join(LOG_DIR, "tonka_agent.log"),
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        ),
         logging.StreamHandler(sys.stdout),
     ],
 )
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("tonka_agent")
+
+_RECENT_TTL = 1800
+_pending_retries: dict[str, dict] = {}
+_pending_gauth_chats: dict[tuple[int, int | None], float] = {}
+_awaiting_notes_chats: dict[tuple[int, int | None], float] = {}
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _prune_dict_ttl(store: dict, ttl_sec: int = _RECENT_TTL) -> None:
+    cutoff = time.time() - ttl_sec
+    for k in [k for k, v in store.items() if (v.get("ts", 0) if isinstance(v, dict) else v) < cutoff]:
+        store.pop(k, None)
+
+
+def _parse_slash_command(text: str) -> tuple[str, str]:
+    """Parse '/cmd@BotName args' without truncating '@' inside arguments."""
+    s = (text or "").strip()
+    if not s.startswith("/"):
+        return "", s
+    head, sep, tail = s.partition(" ")
+    cmd = head.split("@", 1)[0].lower()
+    return cmd, f"{cmd}{sep}{tail}".strip()
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -325,12 +358,13 @@ async def send_message(
     thread_id: int | None = None,
     parse_mode: str = "HTML",
     disable_web_page_preview: bool = True,
+    reply_markup: dict | None = None,
 ) -> int | None:
     """Send message (optionally to a Forum Topic thread) and return first sent message_id."""
     max_len = 3900
     first_id = None
-    for i in range(0, len(text), max_len):
-        chunk = text[i : i + max_len]
+    chunks = [text[i : i + max_len] for i in range(0, max(1, len(text)), max_len)]
+    for idx, chunk in enumerate(chunks):
         formatted = _md_to_tg_html(chunk) if parse_mode == "HTML" else chunk
         payload: dict = {
             "chat_id": chat_id,
@@ -341,6 +375,8 @@ async def send_message(
             payload["message_thread_id"] = thread_id
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_markup and idx == len(chunks) - 1:
+            payload["reply_markup"] = reply_markup
         try:
             r = await client.post(f"{API_BASE}/sendMessage", json=payload)
             if r.status_code != 200 and parse_mode:
@@ -351,6 +387,8 @@ async def send_message(
                 }
                 if thread_id:
                     fallback_payload["message_thread_id"] = thread_id
+                if reply_markup and idx == len(chunks) - 1:
+                    fallback_payload["reply_markup"] = reply_markup
                 r = await client.post(f"{API_BASE}/sendMessage", json=fallback_payload)
             if r.status_code == 200 and first_id is None:
                 first_id = r.json().get("result", {}).get("message_id")
@@ -365,6 +403,7 @@ async def edit_message(
     message_id: int,
     text: str,
     parse_mode: str = "HTML",
+    reply_markup: dict | None = None,
 ):
     formatted = _md_to_tg_html(text[:3900]) if parse_mode == "HTML" else text[:3900]
     payload: dict = {
@@ -375,15 +414,106 @@ async def edit_message(
     }
     if parse_mode:
         payload["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
     try:
         r = await client.post(f"{API_BASE}/editMessageText", json=payload)
         if r.status_code != 200 and parse_mode:
-            await client.post(
-                f"{API_BASE}/editMessageText",
-                json={"chat_id": chat_id, "message_id": message_id, "text": text[:3900]},
-            )
+            fb: dict = {"chat_id": chat_id, "message_id": message_id, "text": text[:3900]}
+            if reply_markup is not None:
+                fb["reply_markup"] = reply_markup
+            await client.post(f"{API_BASE}/editMessageText", json=fb)
     except Exception:
         pass
+
+
+def _build_main_menu_markup() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📚 Заметки", "callback_data": "ui:notes_prompt"},
+                {"text": "📅 Календарь", "callback_data": "ui:cal:7"},
+                {"text": "⏰ Напоминания", "callback_data": "ui:rem"},
+            ],
+            [
+                {"text": "🎵 Музыка", "callback_data": "ui:music"},
+                {"text": "🤖 Модель", "callback_data": "ui:model"},
+                {"text": "⚙️ Статус", "callback_data": "ui:status"},
+            ],
+            [
+                {"text": "📊 Дайджест", "callback_data": "ui:digest"},
+                {"text": "🧹 Сброс ветки", "callback_data": "ui:reset"},
+            ],
+        ]
+    }
+
+
+def _build_model_markup() -> dict:
+    quick_models = [
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemma-4-31b-it",
+    ]
+    rows: list[list[dict]] = []
+    for i in range(0, len(quick_models), 2):
+        row = []
+        for m in quick_models[i : i + 2]:
+            label = f"• {m}" if pinned_model == m else m
+            row.append({"text": label, "callback_data": f"setmodel:{m}"})
+        rows.append(row)
+    auto_lbl = "• 🔄 Автокаскад" if pinned_model is None else "🔄 Автокаскад"
+    rows.append([{"text": auto_lbl, "callback_data": "setmodel:auto"}])
+    return {"inline_keyboard": rows}
+
+
+def _build_cal_markup(days: int = 7) -> dict:
+    return {
+        "inline_keyboard": [[
+            {"text": "📅 7 дней", "callback_data": "ui:cal:7"},
+            {"text": "📆 14 дней", "callback_data": "ui:cal:14"},
+            {"text": "🔄 Обновить", "callback_data": f"ui:cal:{days}"},
+        ]]
+    }
+
+
+def _build_music_markup() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "▶️ Play", "callback_data": "mus:play"},
+                {"text": "⏸ Pause", "callback_data": "mus:pause"},
+                {"text": "⏭ Next", "callback_data": "mus:next"},
+            ],
+            [{"text": "🔄 Обновить", "callback_data": "ui:music"}],
+        ]
+    }
+
+
+def _build_reminders_view() -> tuple[str, dict]:
+    rem_rows = storage.list_active_reminders()
+    watch_rows = storage.list_active_watchers()
+    txt = storage.list_reminders() + "\n\n" + storage.list_watchers()
+    kb_rows: list[list[dict]] = []
+    del_btns: list[dict] = []
+    for r in rem_rows[:6]:
+        del_btns.append({"text": f"🗑 Нап. #{r['id']}", "callback_data": f"del_rem:{r['id']}"})
+    for w in watch_rows[:6]:
+        del_btns.append({"text": f"🗑 Трек. #{w['id']}", "callback_data": f"del_watch:{w['id']}"})
+    for i in range(0, len(del_btns), 2):
+        kb_rows.append(del_btns[i : i + 2])
+    kb_rows.append([{"text": "🔄 Обновить", "callback_data": "ui:rem"}])
+    return txt, {"inline_keyboard": kb_rows}
+
+
+async def _get_server_status_text() -> str:
+    disk = await asyncio.to_thread(run_bash, "df -h / | tail -n 1 | awk '{print $4 \" свободно из \" $2}'")
+    uptime = await asyncio.to_thread(run_bash, "uptime | sed 's/.*up //' | sed 's/, [0-9]* user.*//'")
+    if sys.platform == "darwin":
+        batt = await asyncio.to_thread(run_bash, "pmset -g batt | grep -E 'InternalBattery|[0-9]+%'")
+        return f"MacBook\nБатарея: {batt}\nДиск: {disk}\nАптайм: {uptime}"
+    ram = await asyncio.to_thread(run_bash, "LC_ALL=C free -h | awk '/Mem:/ {print $3 \"/\" $2}'")
+    return f"Ubuntu Server\nRAM: {ram}\nДиск: {disk}\nАптайм: {uptime}"
 
 
 def _format_step_preview(fname: str, fargs: dict) -> str:
@@ -511,6 +641,7 @@ async def run_agent_turn(
 
 
 async def handle_callback(client: httpx.AsyncClient, cb: dict):
+    global pinned_model
     cb_id = cb.get("id")
     user_id = cb.get("from", {}).get("id")
     if user_id != ALLOWED_USER_ID:
@@ -531,32 +662,20 @@ async def handle_callback(client: httpx.AsyncClient, cb: dict):
             await edit_message(client, chat_id, msg_id, "⏳ Отправляю...", parse_mode="")
         res = await execute_pending_send(draft_id)
         if chat_id and msg_id:
-            await client.post(
-                f"{API_BASE}/editMessageText",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": f"✅ {res}",
-                    "reply_markup": {"inline_keyboard": []},
-                },
-            )
+            await edit_message(client, chat_id, msg_id, f"✅ {res}", parse_mode="", reply_markup={"inline_keyboard": []})
             hist = load_history(chat_id, thread_id)
-            hist.append({"role": "model", "parts": [{"text": f"[Подтверждено пользователяй кнопкой]: {res}"}]})
+            hist.append({"role": "model", "parts": [{"text": f"[Подтверждено кнопкой]: {res}"}]})
             save_history(chat_id, thread_id, hist)
-    elif data_str.startswith("cancel:"):
+        return
+
+    if data_str.startswith("cancel:"):
         draft_id = data_str.split(":", 1)[1]
         res = cancel_pending_send(draft_id)
         if chat_id and msg_id:
-            await client.post(
-                f"{API_BASE}/editMessageText",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": f"❌ {res}",
-                    "reply_markup": {"inline_keyboard": []},
-                },
-            )
-    elif data_str.startswith("act_ok:"):
+            await edit_message(client, chat_id, msg_id, f"❌ {res}", parse_mode="", reply_markup={"inline_keyboard": []})
+        return
+
+    if data_str.startswith("act_ok:"):
         action_id = data_str.split(":", 1)[1]
         if chat_id and msg_id:
             await edit_message(client, chat_id, msg_id, "⏳ Выполняю подтверждённое действие...", parse_mode="")
@@ -565,31 +684,107 @@ async def handle_callback(client: httpx.AsyncClient, cb: dict):
             context={"bot_token": BOT_TOKEN, "chat_id": chat_id, "thread_id": thread_id},
         )
         if chat_id and msg_id:
-            await client.post(
-                f"{API_BASE}/editMessageText",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": f"✅ Выполнено:\n{str(res)[:3500]}",
-                    "reply_markup": {"inline_keyboard": []},
-                },
+            await edit_message(
+                client, chat_id, msg_id, f"✅ Выполнено:\n{str(res)[:3500]}", parse_mode="", reply_markup={"inline_keyboard": []}
             )
             hist = load_history(chat_id, thread_id)
             hist.append({"role": "model", "parts": [{"text": f"[Подтверждено кнопкой]: {str(res)[:1000]}"}]})
             save_history(chat_id, thread_id, hist)
-    elif data_str.startswith("act_no:"):
+        return
+
+    if data_str.startswith("act_no:"):
         action_id = data_str.split(":", 1)[1]
         res = cancel_pending_action(action_id)
         if chat_id and msg_id:
-            await client.post(
-                f"{API_BASE}/editMessageText",
-                json={
-                    "chat_id": chat_id,
-                    "message_id": msg_id,
-                    "text": f"❌ {res}",
-                    "reply_markup": {"inline_keyboard": []},
-                },
+            await edit_message(client, chat_id, msg_id, f"❌ {res}", parse_mode="", reply_markup={"inline_keyboard": []})
+        return
+
+    if data_str.startswith("setmodel:"):
+        arg = data_str.split(":", 1)[1]
+        pinned_model = None if arg == "auto" else arg
+        cur = pinned_model or "автокаскад"
+        txt = f"Текущий режим: <code>{cur}</code>\nКаскад: " + " → ".join(_get_model_order())
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, txt, parse_mode="HTML", reply_markup=_build_model_markup())
+        return
+
+    if data_str.startswith("del_rem:"):
+        storage.delete_reminder(int(data_str.split(":", 1)[1]))
+        txt, markup = _build_reminders_view()
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, txt, parse_mode="", reply_markup=markup)
+        return
+
+    if data_str.startswith("del_watch:"):
+        storage.delete_watcher(int(data_str.split(":", 1)[1]))
+        txt, markup = _build_reminders_view()
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, txt, parse_mode="", reply_markup=markup)
+        return
+
+    if data_str.startswith("mus:"):
+        act = data_str.split(":", 1)[1]
+        if act in ("play", "pause", "next"):
+            await asyncio.to_thread(apple_music, act)
+        np = await asyncio.to_thread(apple_music, "now_playing")
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, np, parse_mode="", reply_markup=_build_music_markup())
+        return
+
+    if data_str.startswith("ui:"):
+        sub = data_str.split(":", 1)[1]
+        if sub == "menu" and chat_id:
+            await send_message(client, chat_id, "Пульт управления <b>tonka_agent</b>:", thread_id=thread_id, reply_markup=_build_main_menu_markup())
+        elif sub == "notes_prompt" and chat_id:
+            _prune_dict_ttl(_awaiting_notes_chats, 600)
+            _awaiting_notes_chats[(chat_id, thread_id)] = time.time()
+            await send_message(client, chat_id, "Напиши вопрос для поиска по <code>./notes</code> следующим сообщением (или сразу <code>/notes вопрос</code>).", thread_id=thread_id)
+        elif sub.startswith("cal:") and chat_id:
+            days = int(sub.split(":", 1)[1] or "7")
+            res = await execute_tool("gcalendar", {"action": "list", "days": days})
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="", reply_markup=_build_cal_markup(days))
+        elif sub == "rem" and chat_id:
+            txt, markup = _build_reminders_view()
+            if msg_id and "Напоминания" in (msg.get("text") or ""):
+                await edit_message(client, chat_id, msg_id, txt, parse_mode="", reply_markup=markup)
+            else:
+                await send_message(client, chat_id, txt, thread_id=thread_id, parse_mode="", reply_markup=markup)
+        elif sub == "music" and chat_id:
+            np = await asyncio.to_thread(apple_music, "now_playing")
+            await send_message(client, chat_id, np, thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
+        elif sub == "model" and chat_id:
+            cur = pinned_model or "автокаскад"
+            await send_message(
+                client,
+                chat_id,
+                f"Текущий режим: <code>{cur}</code>\nКаскад: " + " → ".join(_get_model_order()),
+                thread_id=thread_id,
+                reply_markup=_build_model_markup(),
             )
+        elif sub == "status" and chat_id:
+            res = await _get_server_status_text()
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+        elif sub == "digest" and chat_id:
+            res = await interns_status(True)
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+        elif sub == "reset" and chat_id:
+            save_history(chat_id, thread_id, [])
+            await send_message(client, chat_id, "Контекст этой ветки очищен (долгая память сохранена).", thread_id=thread_id, parse_mode="")
+        return
+
+    if data_str.startswith("retry:"):
+        rid = data_str.split(":", 1)[1]
+        item = _pending_retries.pop(rid, None)
+        if not item:
+            if chat_id and msg_id:
+                await edit_message(client, chat_id, msg_id, "Запрос для повтора устарел.", parse_mode="", reply_markup={"inline_keyboard": []})
+            return
+        if chat_id and msg_id:
+            await edit_message(client, chat_id, msg_id, "🔄 Повторяю запрос...", parse_mode="", reply_markup={"inline_keyboard": []})
+        history = load_history(chat_id, thread_id)
+        reply = await run_agent_turn(client, chat_id, thread_id, item["user_parts"], item["summary"], history)
+        await send_message(client, chat_id, reply, thread_id=thread_id)
+        return
 
 
 async def handle_update(client: httpx.AsyncClient, update: dict):
@@ -618,140 +813,172 @@ async def handle_update(client: httpx.AsyncClient, update: dict):
     if not text and not voice and not photos:
         return
 
-    clean_cmd = text.split("@")[0].strip() if text.startswith("/") else text
+    cmd_name, _ = _parse_slash_command(text)
+    _, _, cmd_tail = text.partition(" ")
+    cmd_tail = cmd_tail.strip()
 
-    if clean_cmd in ("/start", "/help"):
+    _prune_dict_ttl(_pending_gauth_chats, 900)
+    _prune_dict_ttl(_awaiting_notes_chats, 600)
+    if text and not cmd_name:
+        if text.startswith("http://127.0.0.1:8765/") or (chat_id, thread_id) in _pending_gauth_chats:
+            _pending_gauth_chats.pop((chat_id, thread_id), None)
+            res = await asyncio.to_thread(gsuite.finish_remote_oauth, chat_id, text)
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+            return
+        if (chat_id, thread_id) in _awaiting_notes_chats:
+            _awaiting_notes_chats.pop((chat_id, thread_id), None)
+            res = await notes_station("ask", query=text)
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+            return
+
+    if cmd_name in ("/start", "/help", "/menu"):
         forum_hint = ""
         if FORUM_CHAT_ID:
             cid_num = FORUM_CHAT_ID.replace("-100", "")
             forum_hint = f"\n• Форум по таскам (ветки с отдельной памятью): https://t.me/c/{cid_num}/1"
         help_msg = (
-            "Привет! Это <b>tonka_agent v4.0</b> (каскад Gemini 4 / 3.8 / 3.5 + все плагины + ветки-формы)."
+            "Привет! Это <b>tonka_agent v4.1</b> (каскад Gemini 4 / 3.8 / 3.5 + ИИ-станция по ./notes + кнопки управления)."
             f"{forum_hint}\n\n"
             "Команды:\n"
+            "• <code>/menu</code> — пульт быстрых кнопок\n"
             "• <code>/new название</code> — создать новую ветку-форму под таску\n"
             "• <code>/notes вопрос</code> — запрос в изолированную Docker ИИ-станцию по ./notes со сносками [n]\n"
             "• <code>/model</code> — посмотреть/выбрать модель Gemini\n"
             "• <code>/plugins</code> — список всех подключенных плагинов\n"
-            "• <code>/digest</code> — статус доков всех 6 команд стажеров\n"
+            "• <code>/digest</code> — статус доков\n"
+            "• <code>/reminders</code> — напоминания и трекеры (с удалением кнопкой)\n"
+            "• <code>/gauth</code> — обновить авторизацию Google OAuth прямо из Telegram\n"
             "• <code>/np</code>, <code>/play</code>, <code>/pause</code>, <code>/next</code> — Apple Music\n"
-            "• <code>/status</code> — батарея и диск Mac\n"
+            "• <code>/status</code> — RAM/диск/аптайм\n"
             "• <code>/memory</code> — что я помню | <code>/reset</code> — очистить контекст этой ветки\n"
-            "• <code>/sh команда</code> — выполнить в zsh"
+            "• <code>/sh команда</code> — выполнить в shell (с кнопкой подтверждения)"
         )
-        await send_message(client, chat_id, help_msg, thread_id=thread_id)
+        await send_message(client, chat_id, help_msg, thread_id=thread_id, reply_markup=_build_main_menu_markup())
         return
 
-    if clean_cmd == "/reset":
+    if cmd_name == "/reset":
         save_history(chat_id, thread_id, [])
         await send_message(client, chat_id, "Контекст этой ветки очищен (долгая память сохранена).", thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/memory":
+    if cmd_name == "/memory":
         await send_message(client, chat_id, load_memory() or "Память пуста.", thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/plugins":
+    if cmd_name == "/plugins":
         res = await execute_tool("read_skill", {"name": "list"})
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/model" or clean_cmd.startswith("/model "):
-        arg = clean_cmd[6:].strip()
-        if not arg:
+    if cmd_name == "/gauth":
+        if cmd_tail:
+            _pending_gauth_chats.pop((chat_id, thread_id), None)
+            res = await asyncio.to_thread(gsuite.finish_remote_oauth, chat_id, cmd_tail)
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+            return
+        auth_url, err = await asyncio.to_thread(gsuite.start_remote_oauth, chat_id)
+        if not auth_url:
+            await send_message(client, chat_id, f"Не удалось запустить авторизацию: {err}", thread_id=thread_id, parse_mode="")
+            return
+        _pending_gauth_chats[(chat_id, thread_id)] = time.time()
+        await send_message(
+            client,
+            chat_id,
+            "1. Открой ссылку и разреши доступ к Google.\n"
+            "2. После редиректа на <code>http://127.0.0.1:8765/?code=...</code> скопируй адрес из браузера и отправь сюда.",
+            thread_id=thread_id,
+            reply_markup={"inline_keyboard": [[{"text": "🔗 Авторизовать Google", "url": auth_url}]]},
+        )
+        return
+
+    if cmd_name == "/model":
+        if not cmd_tail:
             cur = pinned_model or "автокаскад"
             await send_message(
                 client,
                 chat_id,
-                f"Текущий режим: <code>{cur}</code>\nКаскад: " + " → ".join(_get_model_order()) + "\nСменить: <code>/model gemini-4-hydrogen</code> или <code>/model auto</code>",
+                f"Текущий режим: <code>{cur}</code>\nКаскад: " + " → ".join(_get_model_order()),
                 thread_id=thread_id,
+                reply_markup=_build_model_markup(),
             )
-        elif arg == "auto":
+        elif cmd_tail == "auto":
             pinned_model = None
-            await send_message(client, chat_id, "Включен автокаскад: " + " → ".join(DEFAULT_MODELS), thread_id=thread_id, parse_mode="")
+            await send_message(client, chat_id, "Включен автокаскад: " + " → ".join(DEFAULT_MODELS), thread_id=thread_id, parse_mode="", reply_markup=_build_model_markup())
         else:
-            pinned_model = arg
-            await send_message(client, chat_id, f"Приоритетная модель: <code>{pinned_model}</code> (фолбэк сохранен).", thread_id=thread_id)
+            pinned_model = cmd_tail
+            await send_message(client, chat_id, f"Приоритетная модель: <code>{pinned_model}</code> (фолбэк сохранен).", thread_id=thread_id, reply_markup=_build_model_markup())
         return
 
-    if clean_cmd.startswith("/new "):
-        topic_name = clean_cmd[5:].strip()
-        res = await create_topic(topic_name, context={"chat_id": chat_id, "forum_chat_id": FORUM_CHAT_ID or chat_id, "bot_token": BOT_TOKEN})
+    if cmd_name == "/new" and cmd_tail:
+        res = await create_topic(cmd_tail, context={"chat_id": chat_id, "forum_chat_id": FORUM_CHAT_ID or chat_id, "bot_token": BOT_TOKEN})
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/notes" or clean_cmd.startswith("/notes "):
-        q = clean_cmd[6:].strip()
-        if not q:
+    if cmd_name == "/notes":
+        if not cmd_tail:
+            _pending_gauth_chats.pop((chat_id, thread_id), None)
+            _awaiting_notes_chats[(chat_id, thread_id)] = time.time()
             await send_message(
                 client,
                 chat_id,
-                "Использование: <code>/notes твой вопрос</code> (поиск только по ./notes со сносками [n]).",
+                "Использование: <code>/notes твой вопрос</code> (или просто напиши вопрос следующим сообщением).",
                 thread_id=thread_id,
             )
             return
-        res = await notes_station("ask", query=q)
+        res = await notes_station("ask", query=cmd_tail)
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd.startswith("/sh "):
+    if cmd_name == "/sh" and cmd_tail:
         res = await execute_tool(
             "run_bash",
-            {"command": clean_cmd[4:].strip()},
+            {"command": cmd_tail},
             context={"bot_token": BOT_TOKEN, "chat_id": chat_id, "thread_id": thread_id},
         )
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd in ("/np", "/music"):
+    if cmd_name in ("/np", "/music"):
         res = await asyncio.to_thread(apple_music, "now_playing")
-        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
         return
 
-    if clean_cmd == "/pause":
+    if cmd_name == "/pause":
         await asyncio.to_thread(apple_music, "pause")
-        await send_message(client, chat_id, "Пауза.", thread_id=thread_id, parse_mode="")
+        await send_message(client, chat_id, "Пауза.", thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
         return
 
-    if clean_cmd == "/play":
-        await asyncio.to_thread(apple_music, "play")
-        await send_message(client, chat_id, "Играет.", thread_id=thread_id, parse_mode="")
+    if cmd_name == "/play":
+        if not cmd_tail:
+            await asyncio.to_thread(apple_music, "play")
+            await send_message(client, chat_id, "Играет.", thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
+        else:
+            res = await asyncio.to_thread(apple_music, "play_query", cmd_tail)
+            await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
         return
 
-    if clean_cmd.startswith("/play "):
-        res = await asyncio.to_thread(apple_music, "play_query", clean_cmd[6:].strip())
-        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
-        return
-
-    if clean_cmd == "/next":
+    if cmd_name == "/next":
         res = await asyncio.to_thread(apple_music, "next")
-        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="", reply_markup=_build_music_markup())
         return
 
-    if clean_cmd == "/digest":
+    if cmd_name == "/digest":
         res = await interns_status(True)
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/reminders":
-        res = storage.list_reminders() + "\n\n" + storage.list_watchers()
-        await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
+    if cmd_name == "/reminders":
+        txt, markup = _build_reminders_view()
+        await send_message(client, chat_id, txt, thread_id=thread_id, parse_mode="", reply_markup=markup)
         return
 
-    if clean_cmd == "/ledger":
+    if cmd_name == "/ledger":
         res = storage.query_ledger()
         await send_message(client, chat_id, res, thread_id=thread_id, parse_mode="")
         return
 
-    if clean_cmd == "/status":
-        disk = await asyncio.to_thread(run_bash, "df -h / | tail -n 1 | awk '{print $4 \" свободно из \" $2}'")
-        uptime = await asyncio.to_thread(run_bash, "uptime | sed 's/.*up //' | sed 's/, [0-9]* user.*//'")
-        if sys.platform == "darwin":
-            batt = await asyncio.to_thread(run_bash, "pmset -g batt | grep -E 'InternalBattery|[0-9]+%'")
-            msg = f"MacBook\nБатарея: {batt}\nДиск: {disk}\nАптайм: {uptime}"
-        else:
-            ram = await asyncio.to_thread(run_bash, "LC_ALL=C free -h | awk '/Mem:/ {print $3 \"/\" $2}'")
-            msg = f"Ubuntu Server\nRAM: {ram}\nДиск: {disk}\nАптайм: {uptime}"
+    if cmd_name == "/status":
+        msg = await _get_server_status_text()
         await send_message(client, chat_id, msg, thread_id=thread_id, parse_mode="")
         return
 
@@ -792,7 +1019,13 @@ async def handle_update(client: httpx.AsyncClient, update: dict):
     logger.info(f"[chat={chat_id}, thread={thread_id}] Request: {history_summary[:120]}")
     reply = await run_agent_turn(client, chat_id, thread_id, user_parts, history_summary, history)
     logger.info(f"[chat={chat_id}, thread={thread_id}] Reply: {reply[:120]}")
-    await send_message(client, chat_id, reply, thread_id=thread_id)
+    retry_markup = None
+    if reply.startswith(("Ошибка API:", "Модель вернула пустой ответ")):
+        _prune_dict_ttl(_pending_retries)
+        rid = uuid.uuid4().hex[:8]
+        _pending_retries[rid] = {"ts": time.time(), "user_parts": user_parts, "summary": history_summary}
+        retry_markup = {"inline_keyboard": [[{"text": "🔄 Повторить запрос", "callback_data": f"retry:{rid}"}]]}
+    await send_message(client, chat_id, reply, thread_id=thread_id, reply_markup=retry_markup)
 
 
 async def scheduler_loop(tg_client: httpx.AsyncClient):
@@ -839,12 +1072,37 @@ async def scheduler_loop(tg_client: httpx.AsyncClient):
         await asyncio.sleep(20)
 
 
+async def _register_bot_commands(client: httpx.AsyncClient) -> None:
+    commands = [
+        {"command": "menu", "description": "Пульт управления кнопками"},
+        {"command": "notes", "description": "Поиск по ./notes со сносками [n]"},
+        {"command": "reminders", "description": "Напоминания и трекеры"},
+        {"command": "np", "description": "Что играет в Apple Music"},
+        {"command": "model", "description": "Выбор модели Gemini"},
+        {"command": "gauth", "description": "Обновить Google OAuth из чата"},
+        {"command": "status", "description": "Состояние сервера"},
+        {"command": "reset", "description": "Очистить контекст ветки"},
+    ]
+    try:
+        await client.post(f"{API_BASE}/setMyCommands", json={"commands": commands}, timeout=10.0)
+    except Exception as e:
+        logger.warning(f"setMyCommands failed: {type(e).__name__}: {e}")
+
+
+async def _safe_handle_update(client: httpx.AsyncClient, item: dict) -> None:
+    try:
+        await handle_update(client, item)
+    except Exception as e:
+        logger.exception(f"Error handling update: {e}")
+
+
 async def main():
-    logger.info("Starting tonka_agent v4.0 (Full Jarvis: Scheduler + Vision + Global TG + PDF/DOCX + Plugins)...")
+    logger.info("Starting tonka_agent v4.1 (Full Jarvis + Docker AI Station + TG Buttons)...")
     offset = 0
     async with httpx.AsyncClient(
         transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"), timeout=45.0
     ) as client:
+        await _register_bot_commands(client)
         bg_task = asyncio.create_task(scheduler_loop(client))
         try:
             while True:
@@ -853,20 +1111,21 @@ async def main():
                     if resp.status_code == 200:
                         for item in resp.json().get("result", []):
                             offset = item["update_id"] + 1
-                            try:
-                                await handle_update(client, item)
-                            except Exception as e:
-                                logger.exception(f"Error handling update: {e}")
+                            task = asyncio.create_task(_safe_handle_update(client, item))
+                            _bg_tasks.add(task)
+                            task.add_done_callback(_bg_tasks.discard)
                     else:
                         logger.error(f"getUpdates error: {resp.status_code} - {resp.text[:200]}")
                         await asyncio.sleep(5)
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    logger.error(f"Polling exception: {e}")
+                    logger.error(f"Polling exception: {type(e).__name__}: {e}")
                     await asyncio.sleep(3)
         finally:
             bg_task.cancel()
+            for t in list(_bg_tasks):
+                t.cancel()
 
 
 if __name__ == "__main__":

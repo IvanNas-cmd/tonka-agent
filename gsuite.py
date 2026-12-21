@@ -7,6 +7,7 @@ import json
 import os
 import re
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
@@ -61,8 +62,69 @@ def _get_creds() -> Credentials:
             f.write(creds.to_json())
         os.chmod(TOKEN_FILE, 0o600)
     if not creds.valid:
-        raise RuntimeError("Google OAuth токен недействителен — нужно переавторизоваться через auth_google.py.")
+        raise RuntimeError("Google OAuth токен недействителен — нужно переавторизоваться через /gauth (или auth_google.py).")
     return creds
+
+
+_OAUTH_FLOWS: dict[int, object] = {}
+
+
+def extract_oauth_code(raw_input: str) -> str:
+    """Extract OAuth authorization code from either a full redirect URL or raw code string."""
+    s = (raw_input or "").strip()
+    if not s:
+        return ""
+    if "code=" in s:
+        qs_part = urlsplit(s).query if "://" in s else s.lstrip("?")
+        codes = parse_qs(qs_part).get("code") or []
+        if codes:
+            return codes[0].strip()
+        m = re.search(r"[?&]code=([^&\s]+)", s)
+        if m:
+            return m.group(1).strip()
+    return s.split()[0].strip()
+
+
+def start_remote_oauth(chat_id: int = 0) -> tuple[str | None, str]:
+    """Generate a Google OAuth consent URL for remote Telegram re-authorization (/gauth)."""
+    if not os.path.exists(CREDS_FILE):
+        return None, f"Не найден файл {CREDS_FILE}."
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    flow = InstalledAppFlow.from_client_secrets_file(
+        CREDS_FILE,
+        SCOPES,
+        redirect_uri="http://127.0.0.1:8765/",
+    )
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        prompt="consent",
+        include_granted_scopes="true",
+    )
+    _OAUTH_FLOWS[int(chat_id)] = flow
+    return auth_url, ""
+
+
+def finish_remote_oauth(chat_id: int, code_or_url: str) -> str:
+    """Exchange a pasted redirect URL or authorization code for google_token.json."""
+    code = extract_oauth_code(code_or_url)
+    if not code:
+        return "Не нашёл код авторизации. Пришли целиком адрес из строки браузера (`http://127.0.0.1:8765/?code=...`) или сам `code`."
+    flow = _OAUTH_FLOWS.get(int(chat_id))
+    if flow is None:
+        return "Сессия авторизации устарела (или бот перезапускался). Вызови `/gauth` ещё раз."
+
+    os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
+    try:
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(creds.to_json())
+        os.chmod(TOKEN_FILE, 0o600)
+        _OAUTH_FLOWS.pop(int(chat_id), None)
+        return "Google OAuth обновлён и сохранён! Календарь, Диск, Доки и Таблицы снова работают."
+    except Exception as e:
+        return f"Ошибка обмена кода на токен: {e}"
 
 
 def _svc(api: str, version: str):

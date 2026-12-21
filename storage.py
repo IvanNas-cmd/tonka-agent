@@ -160,12 +160,17 @@ def add_reminder(chat_id: int, thread_id: int | None, text: str, when_spec: str)
     return f"Напоминание #{rid} поставлено на {dt_str} (Минск){rec_note}: «{text.strip()}»"
 
 
-def list_reminders() -> str:
+def list_active_reminders() -> list[dict]:
     init_db()
     with _conn() as c:
         rows = c.execute(
             "SELECT id, text, next_fire_ts, recurring FROM reminders WHERE active=1 ORDER BY next_fire_ts ASC"
         ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_reminders() -> str:
+    rows = list_active_reminders()
     if not rows:
         return "Активных напоминаний нет."
     lines = ["Активные напоминания:"]
@@ -220,10 +225,15 @@ def add_watcher(chat_id: int, thread_id: int | None, kind: str, target: str, int
     return f"Трекер #{wid} ({k}: {target.strip()}) запущен, проверка каждые {mins} мин."
 
 
-def list_watchers() -> str:
+def list_active_watchers() -> list[dict]:
     init_db()
     with _conn() as c:
-        rows = c.execute("SELECT id, kind, target, interval_min, last_check_ts FROM watchers WHERE active=1").fetchall()
+        rows = c.execute("SELECT id, kind, target, interval_min, last_check_ts FROM watchers WHERE active=1 ORDER BY id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_watchers() -> str:
+    rows = list_active_watchers()
     if not rows:
         return "Активных фоновых трекеров нет."
     lines = ["Активные трекеры:"]
